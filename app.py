@@ -44,7 +44,7 @@ except FileNotFoundError as e:
     st.error(str(e))
     st.stop()
 
-# --------------------------------------------------------------------------- sidebar
+#SideBar
 st.sidebar.header("Settings")
 st.sidebar.subheader("Energy prices (Indonesia)")
 st.sidebar.caption("Defaults: Pertamina Jakarta prices and PLN R-1 1.300-2.200 VA tariff, early December 2026. "
@@ -78,7 +78,7 @@ st.caption("Data: Natural Resources Canada fuel consumption ratings. Models: Lin
 tab_cmp, tab_eval, tab_data = st.tabs(["Compare vehicles", "Model evaluation", "Dataset explorer"])
 
 
-# --------------------------------------------------------------------------- helpers
+#Helper Method
 def vehicle_picker(col, tag: str, default_cat: str):
     keys = list(CATEGORIES)
     with col:
@@ -131,7 +131,7 @@ def closeness_table(cr, vid: int) -> pd.DataFrame:
     return pd.DataFrame(data, index=["City", "Highway"]).round(2)
 
 
-# --------------------------------------------------------------------------- compare tab
+#compare tab
 with tab_cmp:
     col_a, col_b = st.columns(2)
     cr_a, vid_a = vehicle_picker(col_a, "A", "conv")
