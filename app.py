@@ -29,7 +29,7 @@ SOURCES = {
     "Linear Regression prediction": "Linear Regression",
 }
 CONDITIONS = ["City", "Highway", "Mixed"]
-FUEL_LABELS = {"X": "X - Regular gasoline", "Z": "Z - Premium gasoline", "D": "D - Diesel", "E": "E - E85 ethanol blend"}
+FUEL_LABELS = {"X": "X - Regular gasoline", "Z": "Z - Premium gasoline", "D": "D - Diesel"}
 
 st.set_page_config(page_title="Vehicle Running Cost - Indonesia",layout="wide")
 
