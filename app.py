@@ -1,9 +1,14 @@
-"""Vehicle Energy Consumption Prediction and Cost Comparison - Streamlit app.
+"""Vehicle Running Cost Comparison for Indonesia - Streamlit app.
+
+Machine learning (Linear Regression, Random Forest) estimates energy consumption for
+vehicles that have no official NRCan rating. Running cost is then
+    cost per km = consumption x fuel / electricity price entered by the user.
 
 Run with:  streamlit run app.py
 """
 from __future__ import annotations
 
+from dataclasses import dataclass
 from pathlib import Path
 
 import matplotlib.pyplot as plt
@@ -12,19 +17,21 @@ import pandas as pd
 import streamlit as st
 from scipy import stats
 
-from costing import Prices, break_even, condition_energy_cost, cumulative_cost, with_mixed
+from costing import (Prices, break_even, condition_energy_cost, cumulative_cost,
+                     fleet_cost_per_km, with_mixed)
 from data_utils import CATEGORIES, KWH_PER_LITRE_EQ, OFFICIAL_CITY_SHARE
-from modeling import MODEL_NAMES, predict_native, train_all
+from modeling import MODEL_NAMES, predict_custom, predict_fleet, predict_native, train_all
 
 DATA_DIR = Path(__file__).parent / "data"
 SOURCES = {
+    "Auto (official rating; model for custom vehicles)": "auto",
     "Random Forest prediction": "Random Forest",
     "Linear Regression prediction": "Linear Regression",
-    "Dataset (official rating)": None,
 }
 CONDITIONS = ["City", "Highway", "Mixed"]
+FUEL_LABELS = {"X": "X - Regular gasoline", "Z": "Z - Premium gasoline", "D": "D - Diesel", "E": "E - E85 ethanol blend"}
 
-st.set_page_config(page_title="Vehicle Energy Comparison", page_icon="🚗", layout="wide")
+st.set_page_config(page_title="Vehicle Running Cost - Indonesia",layout="wide")
 
 
 def rp(x: float, decimals: int = 0) -> str:
@@ -44,11 +51,9 @@ except FileNotFoundError as e:
     st.error(str(e))
     st.stop()
 
-#SideBar
+# --------------------------------------------------------------------------- sidebar
 st.sidebar.header("Settings")
 st.sidebar.subheader("Energy prices (Indonesia)")
-st.sidebar.caption("Defaults: Pertamina Jakarta prices and PLN R-1 1.300-2.200 VA tariff, early December 2026. "
-                   "Edit them to match your location.")
 elec_price = st.sidebar.number_input("Electricity (Rp / kWh)", min_value=0.0, value=1444.70, step=10.0)
 fuel_prices = {
     "X": st.sidebar.number_input("Regular gasoline - Pertamax RON 92 (Rp / L)", min_value=0.0, value=15950.0, step=100.0),
@@ -59,49 +64,144 @@ prices = Prices(electricity=elec_price, fuel=fuel_prices)
 
 st.sidebar.subheader("Driving and usage")
 city_pct = st.sidebar.slider("City driving share (%)", 0, 100, int(OFFICIAL_CITY_SHARE * 100),
-                             help="55 % city / 45 % highway is the official NRCan combined weighting. "
-                                  "Raise it to mimic Indonesian stop-and-go traffic.")
+                             help="55 % city / 45 % highway is the official NRCan combined weighting.")
 city_share = city_pct / 100
 annual_km = st.sidebar.number_input("Distance per year (km)", min_value=1000, value=15000, step=1000)
 ev_pct = st.sidebar.slider("PHEV: share of km on electricity (%)", 0, 100, 50,
                            help="Only used for plug-in hybrids. 0 % = never charged, 100 % = always charged.")
 ev_share = ev_pct / 100
 
-st.sidebar.subheader("Consumption values")
-source = st.sidebar.radio("Use for comparison", list(SOURCES), index=0)
-model_name = SOURCES[source]
+st.sidebar.subheader("Indonesian congestion adjustment")
+adjust_pct = st.sidebar.number_input(
+    "Extra city consumption vs NRCan (%)", min_value=0.0, max_value=60.0, value=17.0, step=1.0,
+    help="Applied to CITY consumption only. Default +17 % = fuel use at Jakarta's all-day average speed "
+         "(22.8 km/h) relative to the NRCan city cycle (34 km/h). Use 33 for the rush-hour case (17.8 km/h) "
+         "or 0 for the unadjusted NRCan ratings.")
+adjust = adjust_pct / 100
+st.sidebar.caption(
+    "**Source of the +17 %:** NRCan city test cycle averages 34 km/h (NRCan, Fuel consumption testing). "
+    "Jakarta averages about 22.8 km/h (10 km in 26 min 19 s, TomTom Traffic Index 2025; 17.8 km/h at rush hour). "
+    "Fuel per km at each speed comes from the fuel-speed curve of Hine, Sinaga & Rudjito (TRL / Institute of Road "
+    "Engineering Bandung), fuel = 57.1 + 1262.8/V + 0.00238·V² ml/km: 114 ml/km at 22.8 km/h vs 97 ml/km at 34 km/h. "
+    "Air-conditioning and cold effects are not added because the NRCan 5-cycle ratings already include them. "
+    "Hybrids and EVs probably lose less in slow traffic, so +17 % may overstate their penalty.")
 
-st.title("Vehicle Energy Consumption Prediction and Cost Comparison")
-st.caption("Data: Natural Resources Canada fuel consumption ratings. Models: Linear Regression and "
-           "Random Forest, trained on 80 % of the vehicles.")
+st.sidebar.subheader("Consumption source")
+source_label = st.sidebar.radio("Use for comparison", list(SOURCES), index=0)
+SOURCE_MODE = SOURCES[source_label]
 
-tab_cmp, tab_eval, tab_data = st.tabs(["Compare vehicles", "Model evaluation", "Dataset explorer"])
+st.title("Vehicle Running Cost Comparison for Indonesia")
+st.caption("Machine learning estimates a vehicle's energy consumption; the running cost is that consumption "
+           "multiplied by the fuel and electricity prices you enter. Data: Natural Resources Canada ratings.")
+
+tab_cmp, tab_type, tab_eval, tab_data = st.tabs(
+    ["Compare vehicles", "Cost by vehicle type", "Prediction accuracy", "Dataset explorer"])
 
 
-#Helper Method
-def vehicle_picker(col, tag: str, default_cat: str):
+# --------------------------------------------------------------------------- vehicles
+@dataclass
+class Vehicle:
+    cr: object
+    row: object          # pandas row (dataset vehicle) or dict (custom vehicle)
+    name: str
+    vid: int | None      # None = custom vehicle without an official rating
+    spec: dict | None = None
+
+
+def custom_vehicle(cr, tag: str, ck: str) -> Vehicle:
+    cat, w = cr.cat, cr.wide
+    st.caption("Enter the specifications of a vehicle that has no NRCan rating. "
+               "The selected model estimates its city and highway consumption.")
+    name = st.text_input("Name", f"Custom vehicle {tag}", key=f"{tag}_cname_{ck}")
+    spec: dict = {}
+    spec["Vehicle class"] = st.selectbox("Vehicle class", sorted(w["Vehicle class"].unique()), key=f"{tag}_cls_{ck}")
+    ttypes = sorted(w["Transmission type"].unique())
+    spec["Transmission type"] = st.selectbox("Transmission type", ttypes, key=f"{tag}_tt_{ck}",
+                                             help="A = automatic, AM = automated manual, AS = automatic with select shift, "
+                                                  "AV = CVT, M = manual")
+    spec["Gears"] = st.number_input("Gears (0 = CVT / unspecified)", 0, 12, int(w["Gears"].mode()[0]), key=f"{tag}_g_{ck}")
+    spec["Model year"] = st.number_input("Model year", 2010, 2035, int(w["Model year"].max()), key=f"{tag}_y_{ck}")
+    ev_kwh = None
+    if cat.key != "bev":
+        spec["Engine size (L)"] = st.number_input("Engine size (L)", 0.5, 8.5, float(w["Engine size (L)"].median()),
+                                                  step=0.1, key=f"{tag}_e_{ck}")
+        spec["Cylinders"] = st.number_input("Cylinders", 2, 16, int(w["Cylinders"].mode()[0]), key=f"{tag}_cy_{ck}")
+        fcol = cat.fuel_col
+        codes = [c for c in FUEL_LABELS if c in set(w[fcol].unique())]
+        spec[fcol] = st.selectbox("Fuel type", codes, format_func=lambda c: FUEL_LABELS[c], key=f"{tag}_f_{ck}")
+    if cat.key != "conv":
+        spec["Motor (kW)"] = st.number_input("Electric motor power (kW)", 1.0, 800.0, float(w["Motor (kW)"].median()),
+                                             step=5.0, key=f"{tag}_m_{ck}")
+    if cat.key == "phev":
+        ev_kwh = st.number_input("Electric consumption (kWh/100 km)", 5.0, 60.0,
+                                 float(w["Electric kWh/100 km"].median()), step=0.5, key=f"{tag}_ek_{ck}",
+                                 help="Not predicted by the models; enter the manufacturer figure if you have one.")
+
+    # warn when an input lies outside what the models were trained on
+    out_of_range = []
+    for col in ("Engine size (L)", "Cylinders", "Motor (kW)", "Gears"):
+        if col in spec and col in w and not (w[col].min() <= spec[col] <= w[col].max()):
+            out_of_range.append(f"{col} {spec[col]} (training range {w[col].min():g}-{w[col].max():g})")
+    if out_of_range:
+        st.warning("Outside the range of the training data, so the estimate is an extrapolation: "
+                   + "; ".join(out_of_range))
+    fam = cr.cv.set_index("Model")["New-family CV R2"]
+    msg = (f"Accuracy for vehicle lines the models have never seen ({cat.label}): "
+           f"Random Forest R² ≈ {fam['Random Forest']:.2f}, Linear Regression R² ≈ {fam['Linear Regression']:.2f}.")
+    (st.warning if fam.max() < 0.6 else st.info)(msg + (" Treat this estimate as unreliable." if fam.max() < 0.6 else ""))
+
+    row = {"Fuel type": spec.get("Fuel type"), "Fuel type 2": spec.get("Fuel type 2"), "Electric kWh/100 km": ev_kwh}
+    return Vehicle(cr=cr, row=row, name=name, vid=None, spec=spec)
+
+
+def vehicle_picker(col, tag: str, default_cat: str) -> Vehicle:
     keys = list(CATEGORIES)
     with col:
         st.subheader(f"Vehicle {tag}")
         ck = st.selectbox("Type", keys, index=keys.index(default_cat),
                           format_func=lambda k: CATEGORIES[k].label, key=f"{tag}_cat")
         cr = results[ck]
+        mode = st.radio("Vehicle", ["From the dataset", "Custom specs (no NRCan rating)"],
+                        horizontal=True, key=f"{tag}_mode")
+        if mode.startswith("Custom"):
+            return custom_vehicle(cr, tag, ck)
         make = st.selectbox("Make", sorted(cr.wide["Make"].unique()), key=f"{tag}_make_{ck}")
         sub = cr.wide[cr.wide["Make"] == make].sort_values("label")
-        vid = st.selectbox("Vehicle", sub["vehicle_id"].tolist(),
+        vid = st.selectbox("Model", sub["vehicle_id"].tolist(),
                            format_func=lambda i: cr.wide.loc[i, "label"], key=f"{tag}_veh_{ck}_{make}")
-    return cr, int(vid)
+        row = cr.wide.loc[int(vid)]
+        return Vehicle(cr=cr, row=row, name=f"{row['Make']} {row['Model']}", vid=int(vid))
 
 
-def get_profile(cr, vid: int):
-    cat = cr.cat
-    row = cr.wide.loc[vid]
-    if model_name is None:
-        native = {"City": float(row[cat.city_col]), "Highway": float(row[cat.hwy_col])}
+def effective_source(v: Vehicle) -> str:
+    """'Dataset', 'Linear Regression' or 'Random Forest'."""
+    if SOURCE_MODE == "auto":
+        return "Dataset" if v.vid is not None else "Random Forest"
+    return SOURCE_MODE
+
+
+def native_consumption(v: Vehicle, src: str) -> dict:
+    cat = v.cr.cat
+    if src == "Dataset":
+        base = {"City": float(v.row[cat.city_col]), "Highway": float(v.row[cat.hwy_col])}
+    elif v.vid is not None:
+        base = predict_native(v.cr, src, v.vid)
     else:
-        native = predict_native(cr, model_name, vid)
-    per = condition_energy_cost(cat, row, native, prices, ev_share)
-    return row, with_mixed(per, city_share)
+        base = predict_custom(v.cr, src, v.spec)
+    return {k: x * (1 + (adjust if k == "City" else 0.0)) for k, x in base.items()}
+
+
+def cost_row(v: Vehicle) -> dict:
+    kwh = v.row.get("Electric kWh/100 km")
+    kwh = None if kwh is None or pd.isna(kwh) else float(kwh)
+    return {"Fuel type": v.row.get("Fuel type"), "Fuel type 2": v.row.get("Fuel type 2"),
+            "Electric kWh/100 km": kwh}
+
+
+def profile(v: Vehicle, src: str) -> dict:
+    per = condition_energy_cost(v.cr.cat, cost_row(v), native_consumption(v, src), prices, ev_share,
+                                ev_factor={"City": 1 + adjust, "Highway": 1.0})
+    return with_mixed(per, city_share)
 
 
 def profile_table(cat, per) -> pd.DataFrame:
@@ -116,51 +216,66 @@ def profile_table(cat, per) -> pd.DataFrame:
     return pd.DataFrame(rows, index=CONDITIONS).T
 
 
-def short_name(row) -> str:
-    return f"{row['Make']} {row['Model']}"
+def cost_by_source(v: Vehicle) -> pd.DataFrame:
+    """Operating cost of one vehicle under each possible consumption source."""
+    rows = {}
+    sources = (["Dataset"] if v.vid is not None else []) + list(MODEL_NAMES)
+    for s in sources:
+        per = profile(v, s)
+        label = "Official rating" if s == "Dataset" else s
+        rows[label] = [rp(per[c]["cost_km"]) for c in CONDITIONS] + [rp(per["Mixed"]["cost_km"] * annual_km)]
+    return pd.DataFrame(rows, index=["City (Rp/km)", "Highway (Rp/km)", "Mixed (Rp/km)", "Mixed per year"]).T
 
 
-def closeness_table(cr, vid: int) -> pd.DataFrame:
-    cat, row = cr.cat, cr.wide.loc[vid]
-    actual = {"City": float(row[cat.city_col]), "Highway": float(row[cat.hwy_col])}
+def closeness_table(v: Vehicle) -> pd.DataFrame:
+    cr, cat = v.cr, v.cr.cat
+    actual = {"City": float(v.row[cat.city_col]), "Highway": float(v.row[cat.hwy_col])}
     data = {f"Dataset ({cat.native_unit})": [actual["City"], actual["Highway"]]}
     for m in MODEL_NAMES:
-        p = predict_native(cr, m, vid)
+        p = predict_native(cr, m, v.vid)
         data[m] = [p["City"], p["Highway"]]
         data[f"{m} error (%)"] = [100 * (p[c] - actual[c]) / actual[c] for c in ("City", "Highway")]
     return pd.DataFrame(data, index=["City", "Highway"]).round(2)
 
 
-#compare tab
+# --------------------------------------------------------------------------- compare tab
 with tab_cmp:
     col_a, col_b = st.columns(2)
-    cr_a, vid_a = vehicle_picker(col_a, "A", "conv")
-    cr_b, vid_b = vehicle_picker(col_b, "B", "bev")
+    va = vehicle_picker(col_a, "A", "conv")
+    vb = vehicle_picker(col_b, "B", "bev")
+    src_a, src_b = effective_source(va), effective_source(vb)
+    per_a, per_b = profile(va, src_a), profile(vb, src_b)
+    name_a, name_b = va.name, vb.name
 
-    row_a, per_a = get_profile(cr_a, vid_a)
-    row_b, per_b = get_profile(cr_b, vid_b)
-    name_a, name_b = short_name(row_a), short_name(row_b)
+    st.caption(f"Driving mix: {city_pct} % city / {100 - city_pct} % highway"
+               + (f" · city consumption +{adjust_pct:.0f} % for Indonesian congestion (see sidebar for the source)" if adjust_pct else " · no congestion adjustment")
+               + ". Mixed values weight consumption per distance, not km/L.")
 
-    st.caption(f"Consumption source: **{source}**. Driving mix: {city_pct} % city / {100 - city_pct} % highway. "
-               f"Mixed values weight consumption per distance, not km/L.")
-
-    for col, cr, vid, row, per, tag in ((col_a, cr_a, vid_a, row_a, per_a, "A"),
-                                        (col_b, cr_b, vid_b, row_b, per_b, "B")):
+    for col, v, per, src, tag in ((col_a, va, per_a, src_a, "A"), (col_b, vb, per_b, src_b, "B")):
         with col:
-            st.dataframe(profile_table(cr.cat, per), width="stretch")
-            extra = f"Tailpipe CO2 (dataset): **{row['CO2 emissions (g/km)']:.0f} g/km**"
-            if cr.cat.key == "phev":
-                extra += (f" · Electric use (dataset, combined): **{row['Electric kWh/100 km']:.1f} kWh/100 km**, "
-                          f"electric range {row['Range 1 (km)']} km")
-            if cr.cat.key == "bev":
-                extra += f" · Range **{row['Range (km)']} km** · Recharge {row['Recharge time (h)']} h"
-            st.caption(extra)
-            with st.expander("How close is the prediction to the dataset?"):
-                in_test = vid in cr.test_ids
-                st.write("This vehicle is in the **held-out test set** (the models never saw it)." if in_test
-                         else "This vehicle was in the **training set**, so its prediction is optimistic. "
-                              "Pick a held-out vehicle to see the honest error.")
-                st.dataframe(closeness_table(cr, vid), width="stretch")
+            st.markdown("**Consumption source:** " + ("official NRCan rating" if src == "Dataset"
+                                                      else f"{src} estimate"
+                                                      + (" (no official rating)" if v.vid is None else "")))
+            st.dataframe(profile_table(v.cr.cat, per), width="stretch")
+            if v.vid is not None:
+                extra = f"Tailpipe CO2 (dataset): **{v.row['CO2 emissions (g/km)']:.0f} g/km**"
+                if v.cr.cat.key == "phev":
+                    extra += (f" · Electric use (dataset, combined): **{v.row['Electric kWh/100 km']:.1f} kWh/100 km**, "
+                              f"electric range {v.row['Range 1 (km)']} km")
+                if v.cr.cat.key == "bev":
+                    extra += f" · Range **{v.row['Range (km)']} km** · Recharge {v.row['Recharge time (h)']} h"
+                st.caption(extra)
+            elif v.cr.cat.key == "phev":
+                st.caption("Electric consumption is the value you entered; the model only estimates gasoline-mode use.")
+            st.write("**Operating cost under each consumption source**")
+            st.dataframe(cost_by_source(v), width="stretch")
+            if v.vid is not None:
+                with st.expander("How close is the prediction to the dataset?"):
+                    in_test = v.vid in v.cr.test_ids
+                    st.write("This vehicle is in the **held-out test set** (the models never saw it)." if in_test
+                             else "This vehicle was in the **training set**, so its prediction is optimistic. "
+                                  "Pick a held-out vehicle to see the honest error.")
+                    st.dataframe(closeness_table(v), width="stretch")
 
     st.divider()
     m1, m2, m3 = st.columns(3)
@@ -180,10 +295,10 @@ with tab_cmp:
         (axes[0], "le100", 1.0, "Energy consumption (common basis)", "Le / 100 km  (lower is better)"),
         (axes[1], "cost_km", 100 / 1000, "Operating cost", "Rp thousand / 100 km  (lower is better)"),
     ):
-        va = [per_a[c][key] * scale for c in CONDITIONS]
-        vb = [per_b[c][key] * scale for c in CONDITIONS]
-        b1 = ax.bar(x - w / 2, va, w, label=f"A: {name_a}")
-        b2 = ax.bar(x + w / 2, vb, w, label=f"B: {name_b}")
+        vals_a = [per_a[c][key] * scale for c in CONDITIONS]
+        vals_b = [per_b[c][key] * scale for c in CONDITIONS]
+        b1 = ax.bar(x - w / 2, vals_a, w, label=f"A: {name_a}")
+        b2 = ax.bar(x + w / 2, vals_b, w, label=f"B: {name_b}")
         ax.bar_label(b1, fmt="%.1f", fontsize=8)
         ax.bar_label(b2, fmt="%.1f", fontsize=8)
         ax.set_xticks(x, CONDITIONS)
@@ -195,12 +310,13 @@ with tab_cmp:
     st.caption(f"Le = litre-equivalent of gasoline (1 L = {KWH_PER_LITRE_EQ} kWh). It lets petrol, hybrid and "
                "electric vehicles be compared on one scale.")
 
-    # ---- break-even
-    st.subheader("Break-even analysis")
+    # ---- break-even and payback
+    st.subheader("Break-even and payback")
     st.caption("Total cost = purchase price + energy cost over distance. The dataset has no prices, so enter them here.")
-    p1, p2 = st.columns(2)
-    price_a = p1.number_input(f"Purchase price of A (Rp million)", min_value=0.0, value=0.0, step=10.0) * 1e6
-    price_b = p2.number_input(f"Purchase price of B (Rp million)", min_value=0.0, value=0.0, step=10.0) * 1e6
+    p1, p2, p3 = st.columns(3)
+    price_a = p1.number_input("Purchase price of A (Rp million)", min_value=0.0, value=0.0, step=10.0) * 1e6
+    price_b = p2.number_input("Purchase price of B (Rp million)", min_value=0.0, value=0.0, step=10.0) * 1e6
+    target_years = p3.number_input("Target payback period (years)", min_value=1, max_value=30, value=5)
 
     cost_a, cost_b = per_a["Mixed"]["cost_km"], per_b["Mixed"]["cost_km"]
     be = break_even(price_a, price_b, cost_a, cost_b)
@@ -218,14 +334,16 @@ with tab_cmp:
         d = be["distance_km"]
         st.success(f"Vehicle {be['pricier']} costs more to buy but saves {rp(be['saving_per_km'])} per km. "
                    f"It breaks even with vehicle {be['cheaper_upfront']} after **{d:,.0f} km** "
-                   f"(about **{d / annual_km:.1f} years** at {annual_km:,} km per year).")
+                   f"(about **{d / annual_km:.1f} years** at {annual_km:,} km per year). "
+                   f"To pay back within {target_years} years you would need to drive at least "
+                   f"**{d / target_years:,.0f} km per year**.")
 
-    if be["status"] == "ok":
-        xmax = max(1.5 * be["distance_km"], 2 * annual_km)
-    else:
-        xmax = 10 * annual_km
+    xmax = max(1.5 * be["distance_km"], 2 * annual_km) if be["status"] == "ok" else 10 * annual_km
     dist = np.linspace(0, xmax, 200)
-    fig2, ax2 = plt.subplots(figsize=(8, 3.6), constrained_layout=True)
+    n_plots = 2 if be["status"] == "ok" else 1
+    fig2, axs = plt.subplots(1, n_plots, figsize=(6 * n_plots + 1, 3.8), constrained_layout=True)
+    axs = np.atleast_1d(axs)
+    ax2 = axs[0]
     ax2.plot(dist / 1000, cumulative_cost(price_a, cost_a, dist) / 1e6, label=f"A: {name_a}")
     ax2.plot(dist / 1000, cumulative_cost(price_b, cost_b, dist) / 1e6, label=f"B: {name_b}")
     if be["status"] == "ok":
@@ -236,18 +354,99 @@ with tab_cmp:
     ax2.set_ylabel("Cumulative cost (Rp million)")
     ax2.set_title("Purchase price + energy cost")
     ax2.legend(fontsize=8)
+    if be["status"] == "ok":
+        ax3 = axs[1]
+        per_year = np.linspace(2000, 40000, 200)
+        years = be["distance_km"] / per_year
+        ax3.plot(per_year / 1000, years)
+        ax3.axhline(target_years, color="gray", linestyle="--", linewidth=1)
+        ax3.axvline(be["distance_km"] / target_years / 1000, color="gray", linestyle=":", linewidth=1)
+        ax3.set_ylim(0, max(2 * target_years, min(years.max(), 40)))
+        ax3.set_xlabel("Distance driven per year (thousand km)")
+        ax3.set_ylabel("Years to pay back")
+        ax3.set_title("Payback time vs annual distance")
     st.pyplot(fig2)
     plt.close(fig2)
-    if any(r.cat.key == "phev" for r in (cr_a, cr_b)):
+    if any(v.cr.cat.key == "phev" for v in (va, vb)):
         st.caption(f"PHEV cost assumes {ev_pct} % of km on electricity (sidebar). The dataset only gives combined "
                    "electric consumption, which is used for both city and highway.")
 
-# --------------------------------------------------------------------------- evaluation tab
+# --------------------------------------------------------------------------- cost by type
+with tab_type:
+    st.subheader("What does each vehicle type cost to run?")
+    type_src = st.radio("Consumption source", ["Dataset (official rating)", "Linear Regression", "Random Forest"],
+                        horizontal=True, key="type_src")
+    test_only = st.checkbox("Only vehicles held out from training (the models never saw them)", value=False,
+                            help="Model predictions for vehicles in the training set are optimistic. Tick this for an "
+                                 "honest comparison; the same vehicles are used for all three sources.")
+    src_key = "Dataset" if type_src.startswith("Dataset") else type_src
+
+    def fleet_cost(cr, src, only_test):
+        cat = cr.cat
+        if src == "Dataset":
+            cost = fleet_cost_per_km(cat, cr.wide, prices, city_share, ev_share, adjust)
+        else:
+            p = predict_fleet(cr, src)
+            cost = fleet_cost_per_km(cat, cr.wide, prices, city_share, ev_share, adjust, city=p["City"], hwy=p["Highway"])
+        return cost[cost.index.isin(cr.test_ids)] if only_test else cost
+
+    st.write(f"Running cost of the vehicles in the NRCan tables, using the **{type_src.lower()}** for consumption and "
+             "the prices, driving mix and congestion adjustment in the sidebar.")
+    summary, yearly_data = [], {}
+    for key, cr in results.items():
+        c = fleet_cost(cr, src_key, test_only)
+        yearly = c * annual_km
+        yearly_data[cr.cat.label] = yearly / 1e6
+        summary.append({
+            "Vehicle type": cr.cat.label, "Vehicles": len(c),
+            "Median cost (Rp/km)": rp(c.median()), "Mean cost (Rp/km)": rp(c.mean()),
+            "10th-90th percentile (Rp/km)": f"{rp(c.quantile(.1))} - {rp(c.quantile(.9))}",
+            f"Median cost per year ({annual_km:,} km)": rp(yearly.median()),
+        })
+    st.dataframe(pd.DataFrame(summary), hide_index=True, width="stretch")
+
+    fig5, ax5 = plt.subplots(figsize=(8, 3.8), constrained_layout=True)
+    ax5.boxplot(list(yearly_data.values()), tick_labels=[k.split(" (")[0] for k in yearly_data], showfliers=False)
+    ax5.set_ylabel("Running cost per year (Rp million)")
+    ax5.set_title(f"Yearly running cost at {annual_km:,} km ({city_pct} % city) - {type_src}")
+    st.pyplot(fig5)
+    plt.close(fig5)
+
+    st.write("**Dataset vs Linear Regression vs Random Forest (same vehicles)**")
+    cmp_rows = []
+    for key, cr in results.items():
+        base = fleet_cost(cr, "Dataset", test_only)
+        row = {"Vehicle type": cr.cat.label, "Vehicles": len(base), "Dataset median (Rp/km)": rp(base.median())}
+        for mname in MODEL_NAMES:
+            pc = fleet_cost(cr, mname, test_only)
+            row[f"{mname} median (Rp/km)"] = rp(pc.median())
+            row[f"{mname} mean abs. error"] = f"{100 * ((pc - base).abs() / base).mean():.1f} %"
+        cmp_rows.append(row)
+    st.dataframe(pd.DataFrame(cmp_rows), hide_index=True, width="stretch")
+    st.caption("Mean absolute error = average difference between the model's cost per km and the cost from the official "
+               "rating, per vehicle, as a share of the official cost. It shows how much the prediction error matters "
+               "for the cost." + ("" if test_only else " Includes vehicles used for training, so model errors look "
+                                                       "smaller than they would for unseen vehicles."))
+
+    conv = results["conv"]
+    cc = fleet_cost(conv, src_key, test_only)
+    by_fuel = (pd.DataFrame({"Fuel type": conv.wide.loc[cc.index, "Fuel type"].map(lambda c: FUEL_LABELS.get(c, c)), "c": cc})
+               .groupby("Fuel type")["c"].agg(["count", "median"]).reset_index())
+    by_fuel["median"] = by_fuel["median"].map(rp)
+    by_fuel.columns = ["Conventional/hybrid fuel type", "Vehicles", "Median cost (Rp/km)"]
+    st.write("**Conventional / hybrid by fuel type**")
+    st.dataframe(by_fuel, hide_index=True, width="stretch")
+    st.caption("Statistics are unweighted across the vehicles in each file, not sales-weighted. The conventional file "
+               "covers model year 2026 only; the PHEV and BEV files cover 2012-2026. For PHEVs the models estimate "
+               "gasoline-mode consumption only; electric use comes from the dataset, and the cost uses the electric "
+               "share from the sidebar.")
+
+# --------------------------------------------------------------------------- accuracy tab
 with tab_eval:
-    st.subheader("How close do the models get to the dataset?")
-    st.write("Each vehicle table has its own pair of models. Inputs are vehicle specifications plus the driving "
-             "condition; the target is fuel consumption (km/L) or electricity consumption (kWh/km). "
-             "Leaky columns (combined values, CO2, ratings, range, recharge time) are **not** used as inputs.")
+    st.subheader("How accurate are the consumption models?")
+    st.write("The models matter for vehicles **without an official rating**: they estimate consumption from "
+             "specifications (vehicle class, engine size, cylinders, transmission, fuel type, motor power, driving "
+             "condition). Leaky columns (combined values, CO2, ratings, range, recharge time) are **not** used as inputs.")
 
     summary = []
     for key, cr in results.items():
@@ -255,30 +454,25 @@ with tab_eval:
             cvr = cr.cv[cr.cv["Model"] == m["Model"]].iloc[0]
             summary.append({
                 "Vehicle type": cr.cat.label, "Target": cr.cat.target_unit, "Model": m["Model"],
-                "Test MAE": m["MAE"], "Test RMSE": m["RMSE"], "Test R²": m["R2"],
-                "CV R² (5-fold)": cvr["CV R2 (mean)"],
+                "Train R²": m["Train R2"], "Test MAE": m["MAE"], "Test RMSE": m["RMSE"], "Test R²": m["R2"],
+                "CV R² (5-fold)": cvr["CV R2 (mean)"], "New-family R²": cvr["New-family CV R2"],
             })
     sdf = pd.DataFrame(summary)
-    st.dataframe(sdf.style.format({"Test MAE": "{:.4f}", "Test RMSE": "{:.4f}", "Test R²": "{:.3f}",
-                                   "CV R² (5-fold)": "{:.3f}"}), width="stretch", hide_index=True)
-    st.caption("Test = 20 % of vehicles held out (City and Highway rows of one vehicle stay together). "
-               "CV = 5-fold cross-validation grouped by vehicle. MAE and RMSE are in the target unit.")
+    st.dataframe(sdf.style.format({"Train R²": "{:.3f}", "Test MAE": "{:.4f}", "Test RMSE": "{:.4f}",
+                                   "Test R²": "{:.3f}", "CV R² (5-fold)": "{:.3f}", "New-family R²": "{:.3f}"}),
+                 width="stretch", hide_index=True)
+    st.caption("Test = 20 % of vehicles held out. CV = 5-fold cross-validation grouped by vehicle. "
+               "**New-family R²** holds out whole model families (make + first word of the model name), which is the "
+               "honest test for predicting a vehicle line that is not in the dataset. A gap between Train R² and Test R² "
+               "indicates overfitting; low Train R² indicates underfitting.")
 
-    wins = []
-    for key, cr in results.items():
-        best = cr.metrics.sort_values("RMSE").iloc[0]
-        wins.append(f"{cr.cat.label}: **{best['Model']}** (test RMSE {best['RMSE']:.4f} {cr.cat.target_unit})")
-    st.write("Lowest test error per table: " + " · ".join(wins))
-
-    st.divider()
     ek = st.selectbox("Details for", list(CATEGORIES), format_func=lambda k: CATEGORIES[k].label, key="eval_cat")
     cr = results[ek]
-    st.write(f"{len(cr.wide)} vehicles, {len(cr.long)} rows after cleaning. "
-             f"Features used: {', '.join(cr.features)}.")
+    st.write(f"{len(cr.wide)} vehicles, {len(cr.long)} rows after cleaning. Features used: {', '.join(cr.features)}.")
     d1, d2 = st.columns(2)
     d1.write("**Hold-out test set**")
     d1.dataframe(cr.metrics.round(4), hide_index=True, width="stretch")
-    d2.write("**5-fold cross-validation**")
+    d2.write("**Cross-validation**")
     d2.dataframe(cr.cv.round(4), hide_index=True, width="stretch")
 
     fig3, axes3 = plt.subplots(1, 2, figsize=(10, 4), constrained_layout=True, sharex=True, sharey=True)

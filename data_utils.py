@@ -157,6 +157,9 @@ def load_clean(data_dir: Path | str, cat: Category) -> pd.DataFrame:
     df = df[(df[cat.city_col] > 0) & (df[cat.hwy_col] > 0)].reset_index(drop=True)
     df.insert(0, "vehicle_id", np.arange(len(df)))
     df["label"] = _make_labels(df, cat)
+    # Rough "model family" (make + first word of the model name) used to test
+    # how well the models predict a vehicle line they have never seen.
+    df["family"] = df["Make"].astype(str) + " " + df["Model"].astype(str).str.split().str[0]
     return df.set_index("vehicle_id", drop=False)
 
 
